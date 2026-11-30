@@ -217,6 +217,44 @@ export const SAC_DEFAULTS = Object.freeze({
   replyReasoningFoldChars: 0,
   /** Longest assistant reply kept in one line of a digest (chars). */
   digestReplyChars: 4000,
+  /** 1.4.0: under the size trigger, take every fold the harness can write
+   *  itself (finished turns, repeated goal rounds) before paying a model recap,
+   *  and re-measure the request in between. */
+  mechanicalFirst: false,
+  /** 1.4.0: the recap of a working state leaves out what the pinned request
+   *  already says (objective, output contract) and records exact values one
+   *  per line. */
+  recapDiet: false,
+  /** 1.4.0: the harness extracts exact `key: value` facts from every folded
+   *  span into an append-only table that each checkpoint renders verbatim. */
+  factTable: false,
+  /** Longest fact line (chars); longer values are clipped. */
+  factChars: 160,
+  /** Most facts the table carries (oldest are dropped first). */
+  factMax: 400,
+  /** Most facts taken from one tool result. */
+  factPerResult: 12,
+  /** Estimated tokens the rendered table may take on the surface (0 = no
+   *  limit); the oldest sources leave first beyond it. */
+  factBudgetTokens: 4000,
+  /** 1.4.0: when both state-update attempts are cut off or come back
+   *  empty (a thinking model can spend the whole output cap on reasoning),
+   *  the checkpoint is a harness-written digest of the span instead of a
+   *  partial recap. */
+  recapFallbackDigest: false,
+  /** 1.4.0: an observation larger than this many estimated tokens is not
+   *  kept raw by `keepLastObservation` — it folds at the next pre-step, as a
+   *  harness digest (its head and its facts stay, the bulk leaves), so one
+   *  huge tool result cannot hold the request over the ceiling. 0 = no
+   *  limit (1.3.0 behaviour). */
+  keepLastObservationMaxTokens: 0,
+  /** 1.4.0: reasoning effort the state-update (recap) call asks for ('' = the
+   *  route's default). `'off'` asks a route that declares an `off` level for a
+   *  non-thinking recap; a thinking model spends most of a fold's time and
+   *  output tokens on hidden reasoning, which a ~500-token handoff does not
+   *  need. A route without that level falls back to the default for the rest
+   *  of the session. */
+  recapReasoning: '',
 })
 
 /**
@@ -320,6 +358,16 @@ export function resolvePolicy(config = {}) {
     stateMaxTokensThinking: Math.floor(clampNumber(config.stateMaxTokensThinking, 0, 0, 65_536)),
     replyReasoningFoldChars: Math.floor(clampNumber(config.replyReasoningFoldChars, 0, 0, 10_000_000)),
     digestReplyChars: Math.floor(clampNumber(config.digestReplyChars, SAC_DEFAULTS.digestReplyChars, 80, 400_000)),
+    mechanicalFirst: config.mechanicalFirst === true,
+    recapDiet: config.recapDiet === true,
+    factTable: config.factTable === true,
+    factChars: Math.floor(clampNumber(config.factChars, SAC_DEFAULTS.factChars, 40, 4_000)),
+    factMax: Math.floor(clampNumber(config.factMax, SAC_DEFAULTS.factMax, 10, 10_000)),
+    factPerResult: Math.floor(clampNumber(config.factPerResult, SAC_DEFAULTS.factPerResult, 1, 200)),
+    factBudgetTokens: Math.floor(clampNumber(config.factBudgetTokens, SAC_DEFAULTS.factBudgetTokens, 0, 100_000)),
+    recapFallbackDigest: config.recapFallbackDigest === true,
+    keepLastObservationMaxTokens: Math.floor(clampNumber(config.keepLastObservationMaxTokens, 0, 0, 1_000_000)),
+    recapReasoning: typeof config.recapReasoning === 'string' && /^[a-z]{2,12}$/.test(config.recapReasoning.trim()) ? config.recapReasoning.trim() : '',
   }
   if (policy.foldBelowTokens === 0 || policy.foldBelowTokens > policy.foldAboveTokens) {
     policy.foldBelowTokens = Math.floor(policy.foldAboveTokens / 2)
@@ -585,11 +633,26 @@ function planSegment(nodes, segment, policy, options = {}) {
     // then carries the state + that observation + the new action, which stops
     // the "I folded it away, let me read it again" loop. Only the working state
     // has a next action; in a finished turn the observation would never fold.
-    if (policy.keepLastObservation === true && kind === 'active' && nodes[endIndex]?.type === 'tool/result') {
+    // 1.4.0: an oversized newest action is never the one kept raw (a huge tool
+    // result, or a thinking model's 60K-character reasoning block beside a
+    // tiny one, would keep the request over the ceiling by itself); it folds
+    // with the span. Measured over the whole action: the assistant message
+    // (reasoning included) and its result.
+    const newest = nodes[endIndex]
+    const cpt = policy.charsPerToken ?? SAC_DEFAULTS.charsPerToken
+    // The action's weight: from its assistant message (the nearest one at or
+    // before the cut, reasoning included) through all of its results.
+    let actionChars = newest?.textChars ?? 0
+    for (let index = endIndex - 1; index >= startIdx; index -= 1) {
+      actionChars += nodes[index].textChars ?? 0
+      if (nodes[index].type === 'assistant/message') break
+    }
+    const oversized = (policy.keepLastObservationMaxTokens ?? 0) > 0 && Math.ceil(actionChars / cpt) > policy.keepLastObservationMaxTokens
+    if (policy.keepLastObservation === true && kind === 'active' && newest?.type === 'tool/result' && !oversized) {
       const previous = balancedEnds[balancedEnds.length - 2]
       if (previous !== undefined && previous >= startIdx) endIndex = previous
     }
-    return { endIndex, keptReminder, keptReply }
+    return { endIndex, keptReminder, keptReply, oversized }
   }
   /** Completed actions and character weight of the span that ends at `endIndex`. */
   const measure = (endIndex) => {
@@ -618,6 +681,11 @@ function planSegment(nodes, segment, policy, options = {}) {
   if (cut.keptReminder && !containsAny(options.redelivered, startIdx, cut.endIndex)) cut = selectCut(false)
   if (cut === null) return null
   const endIndex = cut.endIndex
+  // The span holds an oversized observation: an LLM recap would only see a
+  // trimmed copy of it (trimObservationOver), so the harness writes this fold.
+  const holdsOversized = (policy.keepLastObservationMaxTokens ?? 0) > 0 && nodes.slice(startIdx, endIndex + 1)
+    .some((node) => (node.type === 'tool/result' || node.type === 'assistant/message')
+      && node.textChars > policy.keepLastObservationMaxTokens * (policy.charsPerToken ?? SAC_DEFAULTS.charsPerToken))
 
   // Recompute the chosen span's weight: endIndex may have moved back.
   let spanChars = 0
@@ -659,8 +727,9 @@ function planSegment(nodes, segment, policy, options = {}) {
   const withReplyTokens = wantsReply ? Math.ceil(withReply.chars / (policy.charsPerToken ?? SAC_DEFAULTS.charsPerToken)) : 0
   let replyFolded = false
   const modeOut = { digestClip: 0 }
+  const modeOptions = holdsOversized ? { ...options, oversized: true } : options
   let mode = wantsReply
-    ? chooseFoldMode(nodes, startIdx, replyIndex, withReplyTokens, kind, policy, options, relaxed, dedupeOnly || loneHeavyReply, modeOut)
+    ? chooseFoldMode(nodes, startIdx, replyIndex, withReplyTokens, kind, policy, modeOptions, relaxed, dedupeOnly || loneHeavyReply, modeOut)
     : null
   let endIndexFinal = endIndex
   let charsFinal = spanChars
@@ -673,7 +742,7 @@ function planSegment(nodes, segment, policy, options = {}) {
     tokensFinal = withReplyTokens
     actionsFinal = withReply.actions
   } else {
-    mode = chooseFoldMode(nodes, startIdx, endIndex, estimatedTokens, kind, policy, options, relaxed, dedupeOnly || loneHeavyReply, modeOut)
+    mode = chooseFoldMode(nodes, startIdx, endIndex, estimatedTokens, kind, policy, modeOptions, relaxed, dedupeOnly || loneHeavyReply, modeOut)
   }
   if (mode === null) return null
   const span = {
@@ -789,7 +858,7 @@ function chooseFoldMode(nodes, startIdx, endIndex, estimatedTokens, kind, policy
   // The harness writes the fold itself when the digest it would write is small
   // and clearly smaller than the span. What the span weighs does not matter on
   // its own: hidden reasoning leaves a digest for free.
-  const selfWritten = kind === 'frozen' || dedupeOnly || policy.mechanicalSegments === 'all'
+  const selfWritten = kind === 'frozen' || dedupeOnly || policy.mechanicalSegments === 'all' || options.oversized === true
   if (policy.mechanicalFoldMaxTokens > 0 && selfWritten) {
     const fit = mechanicalDigestFit(nodes, startIdx, endIndex, policy)
     const minGain = relaxed ? 1 : (policy.mechanicalMinGainTokens ?? SAC_DEFAULTS.mechanicalMinGainTokens)

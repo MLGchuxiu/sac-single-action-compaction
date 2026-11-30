@@ -12,15 +12,25 @@
 | | |
 |---|---|
 | Paper | Belcak et al., *You don't need long context*, arXiv:2611.05306 (local copy: [paper.pdf](paper.pdf) / [paper.txt](paper.txt); reading notes: [docs/paper-notes.md](docs/paper-notes.md)) |
-| Plugin | [`plugins/dsh-sac-compact`](plugins/dsh-sac-compact/README.md) (v1.3.0, 108 tests) + [`plugins/dsh-sac-preset`](plugins/dsh-sac-preset/README.md) (GUI preset, 7 tests) |
+| Plugin | [`plugins/dsh-sac-compact`](plugins/dsh-sac-compact/README.md) (v1.4.0, 125 tests) + [`plugins/dsh-sac-preset`](plugins/dsh-sac-preset/README.md) (GUI preset, 7 tests) |
 | Harness | [`harness/`](harness/): model client, token accounting, tool sandbox, 5 task families, 13 state-template versions |
 | Benchmarks | Loong / SWE-bench Verified / τ²-bench ([benchmarks/](benchmarks/README.md), downloaded and verified), 4 iterations + a 128K optimization track |
 | Models tested | qwen3.7-flash, deepseek-v4.1-flash, GLM-5.3-Inner (a locally deployed GLM 5.3) |
 | Hard limits | Input cap **130,172** tokens, output cap **8,192** tokens (reproduction track) |
 
-## Latest Release: v1.3.0 (2026-11-28)
+## Latest Release: v1.4.0 (2026-12-01)
 
-> The previous published version was v1.1.0. Full changes, evidence and upgrade instructions are in [CHANGELOG.md](CHANGELOG.md) (Chinese, with an English summary).
+> The previous published version was v1.3.0. Full changes, evidence and upgrade instructions are in [CHANGELOG.md](CHANGELOG.md) (Chinese, with an English summary).
+
+- **v1.4.0 · Harness-written fact table, 32K ceiling, lean recaps**: exact values are no longer copied by the model — the harness extracts `key: value` pairs, JSON pairs and identifiers from tool outputs into an append-only fact table rendered verbatim in every checkpoint, and the model writes a short handoff. Absolute water marks (fold at 27K on the whole request, down to 20K, hard net 29K) keep **every request under 32,768 tokens**. On the same reasoning model (DeepSeek-V4-Flash-0731) the 40-record memory test is **5/5** for shipped 1.4.0 against 1/3 for 1.3.0's shipped configuration and 0/2 for the backed-up 1.3.0 code, and shipped 1.3.0 lets 6–23 requests per run exceed the ceiling; retention 1.00, 0 re-reads. [Report](reports/REPORT-SAC-1.4.0.md)
+- **Shipped-1.3.0 control (2026-12-01)**: 1.3.0's failure is driven by recap truncation on a reasoning model, not by the water marks; its shipped marks do not respect 32K by design. [Report](reports/REPORT-SAC-130-factory-vs-140.md)
+- **τ²-bench full set, 184 tasks (2026-12-01)**: 1.4.0 160/184 against 1.3.0@27K 163/184 — no difference (within noise); at 27K only 2 of 368 simulations folded at all, so the full set answers "does not hurt short tasks". [Report](reports/REPORT-TAU2-FULLSET.md)
+
+---
+
+## Previous releases: v1.3.0 / v1.2.0 (2026-11-25 – 11-28)
+
+> The version published before v1.3.0 was v1.1.0, so v1.2.0's changes are listed there too. Full changes, evidence and upgrade instructions are in [CHANGELOG.md](CHANGELOG.md) (Chinese, with an English summary).
 
 - **v1.3.0 · Cost-aware folding**: folding is triggered by the size of the request instead of the number of actions (shipped water marks: fold once the whole request exceeds "system prompt + tool schemas + 32K", down to + 16K). **A short dialogue never folds** — it sends the same requests as full history — while a long session is held near the water mark. Digests the harness can write are no longer written by a model, and model-written recaps are no longer cut off or refused. Replayed on 13 real long sessions: 2.19B → 189M tokens (−91%); a 40-record memory test was answered 120/120 in 6 of 6 runs (v1.2.0 scored 74/120 on qwen3.8-27b and re-read every file). [Report](reports/REPORT-SAC-PARETO.md)
 - **v1.2.0 · Multi-turn fix**: only the first user message used to be the task anchor, so everything the user said afterwards was folded into a summary — "the user changed the goal, the agent kept working on the first one". Every user instruction is now pinned in the context and only the work between instructions is folded. [Report](reports/REPORT-SAC-MULTITURN.md)
@@ -103,7 +113,7 @@ This project's `recall` tool and `ledger` are direct implementations of that ans
 
 Three things, each independently usable:
 
-1. **Productization**: [`plugins/dsh-sac-compact`](plugins/dsh-sac-compact/README.md) — a real DeepSeek Harness plugin. It hooks `agent/pre-step` and layers SAC as a policy on top of the already-mounted compaction backend; 108 unit/integration tests green (plus 7 for the preset). Install it and use it in daily sessions.
+1. **Productization**: [`plugins/dsh-sac-compact`](plugins/dsh-sac-compact/README.md) — a real DeepSeek Harness plugin. It hooks `agent/pre-step` and layers SAC as a policy on top of the already-mounted compaction backend; 125 unit/integration tests green (plus 7 for the preset). Install it and use it in daily sessions.
 2. **Reproduction**: [`harness/`](harness/) — a verbatim reproduction and ablation testbed of the paper's mechanism. Hard budget of 130,172 input / 8,192 output tokens; all three regimes (FHA/EoCC/SAC) side by side; the evolution of **13 state-template versions (v1–v13)** (v10–v13 are research extensions whose validation-task data is not published).
 3. **Independent validation**: [`benchmarks/`](benchmarks/README.md) + [`reports/`](reports/BENCH-REPORT.md) — the plugin runs inside real `dsh headless` sessions and is compared against a same-model FHA baseline on Loong, SWE-bench Verified, and τ²-bench: 4 iterations plus a 128K optimization track (12 tasks × n=5). **Every number can be reproduced by scripts in this repository.**
 
@@ -135,7 +145,7 @@ This is SAC's core algorithm, a **pure function** — input is the surface node 
 2. **Tool-pairing balanced cut**: the span's right end may only land on a boundary with no unanswered tool calls. The scan maintains an `openToolCalls` counter (+1 per tool call in an assistant message, −1 per tool result); only positions where it returns to zero become candidate cut points. **A tool call that has not received its reply is never folded away** — a hard correctness guarantee.
 3. **Batching and retention**: `actionsPerCompaction` controls how many complete actions each fold absorbs (1 = the paper's strict SAC, 2 = SAC-2, the optimum on our benchmarks); `keepTrailingReply` keeps a final reply without tool calls out of the span (the user-visible answer never enters the state); `keepLastObservation` keeps the newest observation raw (ends the "folded it away → re-read it" loop, at the cost of a slightly higher peak context).
 4. **Size guards and a hard safety net**: `minSpanChars` / `minSpanTokens` — rewriting the state itself costs hundreds of tokens, so folding a tiny span can end up larger; skip it. `contextBudgetTokens` — once the whole surface approaches the model window (e.g. 96K under a 128K window), **force a fold** as the last line of defense against misconfiguration.
-5. **Triggered by cost (since v1.3.0)**: under the shipped configuration a fold is triggered by the size of the whole request — above "fixed prompt + 32K", down to "fixed prompt + 16K" — and a model-written recap must free at least its own size plus 400 tokens. A short dialogue therefore never folds; zeroing the related keys restores the action-count trigger of 1.2.0.
+5. **Triggered by cost (since v1.3.0)**: under the shipped configuration a fold is triggered by the size of the whole request — above "fixed prompt + 32K", down to "fixed prompt + 16K" — and a model-written recap must free at least its own size plus 400 tokens. A short dialogue therefore never folds; zeroing the related keys restores the action-count trigger of 1.2.0. Since v1.4.0 the shipped marks are absolute: fold once the whole request reaches 27K, down to 20K, with the hard net at 29K measured on the whole request, so no request exceeds 32,768 tokens; for a 128K window change the three numbers ([CHANGELOG](CHANGELOG.md#140--2026-12-01)).
 
 ### 4.3 Generating the semantic state: three modes
 
@@ -184,6 +194,7 @@ The paper proved "feasible"; this project answers "**how to do it well, and when
 7. **Making the cost explicit**. The paper's Appendix C admits total tokens need not fall, but gives no "how many extra calls did we pay" comparison. The harness explicitly records `requests / actions / compactions`, turning "the duplicated labor paid for short contexts" into a measurable metric (Loong strict SAC: tokens +44% but peak 6.7K vs 29.3K — trade-offs like this are all laid out in the reports).
 8. **Instruction fidelity in multi-turn sessions** (v1.2.0). The paper's SAC assumes one task per conversation; in a real session the user keeps talking, and up to v1.1.0 every later message was folded into a summary. v1.2.0 pins every user instruction: on τ²-bench (184 tasks) all 521 follow-up user messages stayed verbatim in every model step (the old version folded 347 of them away), with no distinguishable score difference from full history (152 vs 150).
 9. **A cost model for folding** (v1.3.0). The paper does not discuss whether a fold pays for itself. Auditing 820 folds one by one showed that "fold after every two actions" loses money on a ten-step dialogue: ≈4.2K tokens spent per fold for a median 600 tokens of context, 24% refused and 24% cut off, and 27–29% repeated tool calls on the longest dialogues. v1.3.0 switches to a size trigger, a gain guard, harness-written digests and bounded, uncut recaps: on short dialogues it ties full history; on long sessions it saves 67–91% of the tokens while keeping memory intact ([CHANGELOG](CHANGELOG.md)).
+10. **Exact values kept by the harness** (v1.4.0). The paper has the model maintain the state, and on long tasks the summarizer drops part of the accumulated table of facts. v1.4.0 moves `key: value` pairs, JSON pairs and identifiers into a harness-written fact table and has the model write a short handoff only, with absolute marks that keep every request under 32,768 tokens: 5/5 on 40 records and 241/241 twice on 80, retention 1.00, 0 re-reads, where 1.3.0's shipped configuration fails 40 records on the same model and does not respect the ceiling ([CHANGELOG](CHANGELOG.md#140--2026-12-01)).
 
 ## 6. Validation Results
 
@@ -242,10 +253,22 @@ Models: qwen3.8-27b (thinking mode) on τ², GLM-5.3-Inner on the long-range ben
 
 Reports: [REPORT-SAC-PARETO.md](reports/REPORT-SAC-PARETO.md) (v1.3.0); [REPORT-SAC-MULTITURN.md](reports/REPORT-SAC-MULTITURN.md) and [REPORT-TAU2-SAC120-MULTITURN.md](reports/REPORT-TAU2-SAC120-MULTITURN.md) (v1.2.0).
 
+### 6.5 The fact table under a 32K ceiling (v1.4.0, 2026-11-30 – 12-01)
+
+Model: DeepSeek-V4-Flash-0731 (a reasoning model) in real `dsh headless` sessions; constraint: no request above 32,768 tokens. Full tables, reading notes and caveats: [CHANGELOG](CHANGELOG.md#140--2026-12-01) and the reports below (in Chinese).
+
+| Scenario | 1.3.0 (shipped configuration / backed-up code) | **SAC 1.4.0 (shipped)** |
+|---|---|---|
+| 40-record memory test (121 values + a total; per-arm medians) | 1/3 / 0/2; prompt 3.54M / 3.64M; 121 re-reads; 6–23 requests over the ceiling per run | **5/5**; prompt **0.73M**; peak **24,479**; **0** over the ceiling; retention 1.00; 0 re-reads |
+| 80 records (241 values + a total) | 1/1 (7 of 11 folds cut off, recovered by `grep`-ing the bench's progress file); 14 requests over the ceiling | **2/2** (241/241); 0 cut off; **0** over the ceiling |
+| τ²-bench full set, 184 tasks (1 trial each) | 163/184 (1.3.0@27K) | **160/184** — no difference (within noise); only 2 of 368 simulations folded |
+
+Reports: [REPORT-SAC-1.4.0.md](reports/REPORT-SAC-1.4.0.md) (nine iterations and the Pareto front); [REPORT-SAC-130-factory-vs-140.md](reports/REPORT-SAC-130-factory-vs-140.md) (the shipped-1.3.0 control); [REPORT-TAU2-FULLSET.md](reports/REPORT-TAU2-FULLSET.md) (the τ² full set).
+
 ## 7. Quick Start
 
 ```bash
-# Plugin unit + integration tests (108 cases); preset configuration regression (7)
+# Plugin unit + integration tests (125 cases); preset configuration regression (7)
 cd plugins/dsh-sac-compact && node --test test/*.test.js
 cd ../dsh-sac-preset && node --test test/*.test.js
 
@@ -273,15 +296,15 @@ Install at profile level:
 }
 ```
 
-Shipped configuration (v1.3.0) = the 128K tuning + cost-aware folding. 128K tuning (measured optimal, unchanged): `statePrompt: paper` + `actionsPerCompaction: 2` + `keepLastObservation` + `trimObservationOver: 4000` + `stateMaxWords: 400` + `stateInputLean` + `contextBudgetTokens: 96000`. Cost-aware folding: `foldTrigger: size`, `foldMarginTokens: 32000` (down to 16000), `foldMinGainTokens: 400`, `recapMaxRatio: 0.6`, `mechanicalFoldMaxTokens: 4000` (finished turns only). All 47 options are documented in the [plugin README](plugins/dsh-sac-compact/README.md#configuration).
+Shipped configuration (v1.4.0) = the 128K tuning + cost-aware folding + the 32K ceiling and fact table. 128K tuning (measured optimal, unchanged): `statePrompt: paper` + `actionsPerCompaction: 2` + `keepLastObservation` + `trimObservationOver: 4000` + `stateMaxWords: 400` + `stateInputLean` + `contextBudgetTokens: 29000` (measured on the whole request). Cost-aware folding: `foldTrigger: size`, absolute marks `foldAboveTokens: 27000` / `foldBelowTokens: 20000` (`foldMarginTokens: 0`; for a 128K window 100000 / 70000 / 110000), `foldMinGainTokens: 400`, `recapMaxRatio: 0.6`, `mechanicalFoldMaxTokens: 4000` (finished turns only). 32K ceiling and fact table: `mechanicalFirst`, `recapDiet`, `factTable` (`factPerResult` / `factChars` / `factMax` / `factBudgetTokens`), `recapFallbackDigest`, `keepLastObservationMaxTokens: 6000`, `recapReasoning`. All 57 options are documented in the [plugin README](plugins/dsh-sac-compact/README.md#configuration).
 
 ## 8. Repository Layout
 
 | Path | Contents |
 |---|---|
-| [`CHANGELOG.md`](CHANGELOG.md) | **per-version changes**: the v1.2.0 multi-turn fix and v1.3.0 cost-aware folding, with evidence, upgrade and rollback instructions |
+| [`CHANGELOG.md`](CHANGELOG.md) | **per-version changes**: the v1.2.0 multi-turn fix, v1.3.0 cost-aware folding and the v1.4.0 fact table + 32K ceiling, with evidence, upgrade and rollback instructions |
 | [`paper.pdf`](paper.pdf) / [`paper.txt`](paper.txt) | the paper and its extracted text |
-| [`plugins/dsh-sac-compact/`](plugins/dsh-sac-compact/README.md) | **the SAC plugin**: policy layer + state pipeline + 108 tests |
+| [`plugins/dsh-sac-compact/`](plugins/dsh-sac-compact/README.md) | **the SAC plugin**: policy layer + state pipeline + 125 tests |
 | [`plugins/dsh-sac-preset/`](plugins/dsh-sac-preset/README.md) | GUI agent preset (enables SAC per session; 7 tests keep its configuration equal to the plugin's shipped one) |
 | [`plugins/dsh-tau2-bridge/`](plugins/dsh-tau2-bridge/README.md) | τ²-bench bridge plugin: lets DSH + SAC run as the agent under test inside the official orchestrator |
 | [`deploy/`](deploy/templates/README.md) / [`tools/`](tools/build_sac_deploy_kit.py) | templates, end-to-end regression and build script of the offline update kit (Windows / macOS) |
@@ -289,7 +312,7 @@ Shipped configuration (v1.3.0) = the 128K tuning + cost-aware folding. 128K tuni
 | [`harness/bench/`](harness/bench/runner.py) | three benchmark adapters + parallel matrix runner |
 | [`harness/tau2/`](harness/tau2/) / [`harness/session_replay/`](harness/session_replay/README.md) | the official multi-turn τ² testbed; tools that replay fold policies offline from exported session logs |
 | [`benchmarks/`](benchmarks/README.md) | the paper's test sets (SWE-bench Verified 500 / τ²-bench 184 / LOONG 1,600) |
-| [`reports/`](reports/BENCH-REPORT.md) | four benchmark rounds + reproduction reports + the 128K optimization report + the multi-turn forensics + the cost-aware-folding (Pareto) report |
+| [`reports/`](reports/BENCH-REPORT.md) | four benchmark rounds + reproduction reports + the 128K optimization report + the multi-turn forensics + the cost-aware-folding (Pareto) report + the three 1.4.0 reports (fact table / 32K ceiling, the shipped-1.3.0 control, the τ² full set) |
 | [`docs/`](docs/paper-notes.md) | paper reading notes / version tables / benchmark methodology / ecosystem survey / the multi-turn τ² test plan |
 | [`work/`](work/goal_round1/ITERATIONS.md) | per-iteration data of the 128K optimization track |
 
@@ -302,9 +325,10 @@ Version naming note: the **plugin line** (plugin-iter0–iter6 / plugin-v9) and 
 - `inline` mode is unavailable on reasoning models (no text block in tool-call replies); it already falls back stickily to `paper`.
 - Strict SAC's wall-clock cost (more, smaller requests) is significant on SWE-style tasks (4.8×); SAC-2 + `keepLastObservation` brings it to 1.6× — a frequency-vs-latency trade-off, not a defect.
 - The τ²-bench runs in §6.1–6.3 use a static single-turn variant (not the official multi-turn orchestration score); from v1.2.0 on there are also runs on the official multi-turn orchestrator (§6.4). SWE-bench instances are a pure-Python subset runnable in a shared venv. Methods and caveats in [docs/bench-methodology.md](docs/bench-methodology.md).
-- **A known boundary in multi-turn long sessions** (v1.3.0): a model recap written in the middle of a turn is anchored on the request of that moment and does not guarantee every raw value a later question needs; on tasks that must carry many exact values for a long time the summarizer sometimes replaces the accumulated table of facts with a count, and the agent re-reads to recover (1 of 3 runs on the 80-record test), at a token cost close to full history. Wiring the existing `ledger` into the 1.3.0 policy is the next step.
+- **A known boundary in multi-turn long sessions** (v1.3.0; taken over by the fact table since v1.4.0): a model recap written in the middle of a turn is anchored on the request of that moment and does not guarantee every raw value a later question needs; on tasks that must carry many exact values for a long time the summarizer sometimes replaces the accumulated table of facts with a count, and the agent re-reads to recover (1 of 3 runs on the 80-record test), at a token cost close to full history. v1.4.0 moves exact values into the harness-written fact table: under a 32K ceiling 5/5 on 40 records and 241/241 twice on 80, 0 re-reads (§6.5).
 - `maxPinnedInstructions` (default 4) is not a hard cap: an archive fold waits until the old instructions are large enough to be worth a model call, so 48 of 184 τ² sessions ended with 5–9 pinned (fidelity is unaffected; the context is merely larger than "at most 4" suggests).
 - The score conclusions of v1.3.0 go only as far as "the difference from full history is within the noise band": a 36-task τ² subset with 1–4 trials per arm, and one run per SWE / LOONG cell.
+- The v1.4.0 controls use a single model (DeepSeek-V4-Flash-0731): on the 40-record memory test shipped 1.4.0 is 5/5, 1.3.0's shipped configuration 1/3 and the backed-up 1.3.0 code 0/2; the τ² full set (184 tasks, 1 trial each) concludes "no difference (within noise)" rather than "equal" — at 27K only 2 of 368 simulations folded.
 - The Windows-specific parts of the offline update kit were exercised through a simulated win32 platform, not on a real Windows machine; run `update-sac.cmd -check` first on an intranet machine.
 
 ## 10. Citation

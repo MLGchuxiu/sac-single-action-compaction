@@ -1,9 +1,9 @@
 {
   "name": "@local/dsh-sac-compact",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "private": true,
   "type": "module",
-  "description": "Single-Action Compaction (SAC) context compression policy for the DeepSeek Harness — fold completed actions into a compact semantic state (arXiv:2611.05306). 1.1.0 adds the 128K-optimized paper pipeline (lean state updates, oversized-observation trim, recap word cap, hard context budget). 1.2.0 pins every user instruction, anchors the state update on the request it belongs to, and archives older requests verbatim. 1.3.0 adds cost-aware folding (size trigger, gain guard, harness-written digests, bounded and untruncated recaps).",
+  "description": "Single-Action Compaction (SAC) context compression policy for the DeepSeek Harness — fold completed actions into a compact semantic state (arXiv:2611.05306). 1.1.0 adds the 128K-optimized paper pipeline (lean state updates, oversized-observation trim, recap word cap, hard context budget). 1.2.0 pins every user instruction, anchors the state update on the request it belongs to, and archives older requests verbatim. 1.3.0 adds cost-aware folding (size trigger, gain guard, harness-written digests, bounded and untruncated recaps). 1.4.0 keeps every request under a 32,768-token ceiling (absolute water marks), records exact values from tool outputs in a harness-written append-only fact table, leans the working-state recap, takes free digests before model recaps, and falls back to a digest when a recap is cut off or empty.",
   "exports": {
     ".": "./index.js",
     "./policy": "./lib/sac-policy.js",

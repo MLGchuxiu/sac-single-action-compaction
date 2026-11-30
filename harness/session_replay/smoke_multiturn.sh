@@ -9,7 +9,7 @@
 # Nothing touches the real DSH home: DSH_HOME is work/dshhome (the same
 # workspace-local home the benchmark harness uses) and the agent runs in a
 # throw-away workspace. It does call the profile's model (GLM-5.3-Inner via the
-# JMS proxy key stored in that home's credential store).
+# proxy key stored in that home's credential store).
 #
 #   bash harness/session_replay/smoke_multiturn.sh [turns=3]
 set -euo pipefail

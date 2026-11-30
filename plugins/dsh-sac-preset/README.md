@@ -59,6 +59,23 @@
 其余插件（工具、plan mode、subagent、office、web 等）与 `standard` 完全一致。
 完整配置说明见 [`../dsh-sac-compact/README.md`](../dsh-sac-compact/README.md)。
 
+## 32K 上限与事实表（1.4.0）
+
+选本预设的会话里，**没有任何一次请求超过 32,768 token**（绝对水位 27K / 20K，硬保险 29K）。
+在这个上限下，1.3.0 的模型 recap 在 40 条记录的记忆测试上会越写越长、丢值、让代理重读（3 条轨迹全部失败）；
+1.4.0 把精确值交给 harness：
+
+- **事实表**：每次折叠时 harness 从工具结果里抽出 `key: value`、JSON 对和 `INV-138683` 这类编号，追加进一张
+  只增不减的表，每个 checkpoint 原样渲染（`[SAC FACTS]`）；模型只写简短交接（状态、已算出的量、下一步）。
+- **recap 瘦身**：请求本身逐字钉在 surface 上，recap 不再重述目标、输出契约和环境。
+- **先机械后模型、摘要兜底**：harness 能自己写的折叠先做；模型两次都写不出完整 recap 时改用摘要行。
+- 4 个开关（`mechanicalFirst`、`recapDiet`、`factTable`、`recapFallbackDigest`）关掉、水位改回 `foldMarginTokens 32000`
+  就是 1.3.0 的行为。窗口更大时（128K）把 `foldAboveTokens / foldBelowTokens / contextBudgetTokens` 改成 100000 / 70000 / 110000。
+
+实测（[`reports/REPORT-SAC-1.4.0.md`](../../reports/REPORT-SAC-1.4.0.md)，DeepSeek-V4-Flash-0731）：40 条记录 2/2 次满分、
+80 条 241/241、4 轮会话 181/181，事实保留率 1.00，0 重读；相对 1.3.0 prompt token −49%、模型为 recap 写的 token −77%、墙钟 −83%。
+预设的配置与压缩插件 bundle 逐键相同，`test/preset-policy.test.js` 读两份 YAML 比对（期望已改到 1.4.0 水位）。
+
 ## 成本感知折叠（1.3.0）
 
 1.2.0 及之前的预设「每 2 个动作折叠一次」。在 τ²-bench 的 184 题上这套触发方式是亏的：一次模型写的 recap

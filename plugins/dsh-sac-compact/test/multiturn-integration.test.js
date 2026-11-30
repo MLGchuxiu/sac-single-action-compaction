@@ -299,15 +299,15 @@ test('resolveFold follows the plan the pre-step recorded', () => {
   const anchor = { seq: 1, text: FIRST, key: FIRST }
   // Since 1.3.0 the plan also says where the span lies and who writes it.
   assert.deepEqual(
-    resolveFold({ pendingFold: { kind: 'frozen', anchor, released: [], mechanical: true, startSeq: 2, endSeq: 5, estimatedTokens: 900, spanChars: 3150 } }, { messages: [] }, {}, policy),
+    resolveFold({ pendingFold: { kind: 'frozen', anchor, released: [], mechanical: true, startSeq: 2, endSeq: 5, estimatedTokens: 900, spanChars: 3150, digestClip: 640 } }, { messages: [] }, {}, policy),
     {
-      kind: 'frozen', anchorText: FIRST, carry: [], mechanical: true, startSeq: 2, endSeq: 5, estimatedTokens: 900, spanChars: 3150,
+      kind: 'frozen', anchorText: FIRST, carry: [], mechanical: true, digestClip: 640, startSeq: 2, endSeq: 5, estimatedTokens: 900, spanChars: 3150,
     },
   )
   assert.deepEqual(
     resolveFold({ pendingFold: { kind: 'archive', anchor: null, released: [anchor] } }, { messages: [] }, {}, policy),
     {
-      kind: 'archive', anchorText: '', carry: [{ text: FIRST, key: FIRST }], mechanical: false,
+      kind: 'archive', anchorText: '', carry: [{ text: FIRST, key: FIRST }], mechanical: false, digestClip: 0,
       startSeq: undefined, endSeq: undefined, estimatedTokens: 0, spanChars: 0,
     },
   )

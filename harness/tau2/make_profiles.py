@@ -1,6 +1,6 @@
 """Write the DSH headless profiles used by the τ²-bench multi-turn test into the workspace-local DSH home.
 
-    work/tau2/venv/bin/python -m harness.tau2.make_profiles            # all four arms, GLM-5.3-Inner via JMS proxy
+    work/tau2/venv/bin/python -m harness.tau2.make_profiles            # all four arms, GLM-5.3-Inner via proxy
     work/tau2/venv/bin/python -m harness.tau2.make_profiles --only tau2-sac tau2-eocc
     work/tau2/venv/bin/python -m harness.tau2.make_profiles --sac-path work/bench/plugin_versions/multiturn-1.2.0-pin4/dsh-sac-compact
     work/tau2/venv/bin/python -m harness.tau2.make_profiles --provider my-endpoint --model my-model \
@@ -313,6 +313,17 @@ def write_profile(
         f"          - id: {q(model)}",
         f"            name: {q(model)}",
         f"            maxTokens: {int(max_tokens)}",
+        # The proxy meters tokens per hour window and answers 429 with the seconds to
+        # wait; DSH's default policy gives up after five retries in ~16 s, which
+        # ended whole runs on a two-minute pause (2026-11-30).
+        "        retryPolicy:",
+        "          mode: normal",
+        "          maxRetries: 10",
+        "          retryableCodes: [RATE_LIMIT, SERVER, TIMEOUT, TRANSPORT, EMPTY_RESPONSE]",
+        "          backoff:",
+        "            initialDelayMs: 5000",
+        "            maxDelayMs: 300000",
+        "            jitterRatio: 0.05",
         "",
         "# A customer-service agent, not a coding agent.",
         "- id: system-prompt",

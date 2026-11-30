@@ -151,7 +151,7 @@ tau2 run --domain <域> --task-split-name <split> --agent <agent> --agent-llm <�
 
 ### 5.2 换 agent 模型
 
-profile 默认走 JMS 代理上的 GLM-5.3-Inner。换模型时重新生成：
+profile 默认走代理上的 GLM-5.3-Inner。换模型时重新生成：
 
 ```bash
 work/tau2/venv/bin/python -m harness.tau2.make_profiles \

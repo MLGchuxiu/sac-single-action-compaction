@@ -119,12 +119,14 @@ const policy = resolvePolicy(presetConfig)
 test('both patches are read in full: every shipped key is present on both sides', () => {
   const keys = (config) => Object.keys(config).sort()
   assert.deepEqual(keys(presetConfig), keys(bundleConfig))
-  // The keys the cost-aware policy is made of (plugin 1.3.0).
+  // The keys the cost-aware policy is made of (plugin 1.3.0) and the 1.4.0 mechanisms.
   for (const key of ['foldTrigger', 'foldMarginTokens', 'foldAboveTokens', 'foldBelowTokens', 'maxFoldsPerStep',
     'foldMinGainTokens', 'recapExpectedTokens', 'recapMaxRatio', 'mechanicalFoldMaxTokens', 'mechanicalSegments',
     'mechanicalMinGainTokens', 'digestResultChars', 'digestReplyChars', 'digestMaxChars', 'digestShrinkToBudget',
     'replyReasoningFoldChars', 'stateMaxTokensThinking', 'goalDedupe', 'stateProvider', 'stateModel',
-    'stateMaxTokensCeiling', 'standingSourceKinds']) {
+    'stateMaxTokensCeiling', 'standingSourceKinds',
+    'mechanicalFirst', 'recapDiet', 'factTable', 'factPerResult', 'factChars', 'factMax', 'factBudgetTokens', 'recapFallbackDigest',
+    'keepLastObservationMaxTokens', 'recapReasoning']) {
     assert.equal(key in presetConfig, true, `preset config lacks ${key}`)
   }
 })
@@ -134,10 +136,22 @@ test('the preset and the shipped bundle resolve to the same policy', () => {
   assert.deepEqual(resolvePolicy(bundleConfig), policy)
 })
 
-test('that policy is the cost-aware one measured in reports/REPORT-SAC-PARETO.md', () => {
+test('that policy is the cost-aware one of 1.3.0 with the 1.4.0 ceiling and mechanisms (reports/REPORT-SAC-1.4.0.md)', () => {
   assert.equal(policy.statePrompt, 'paper')
   assert.equal(policy.foldTrigger, 'size')
-  assert.equal(policy.foldMarginTokens, 32000)
+  // 1.4.0: absolute water marks that keep every request under 32,768 tokens
+  // (1.3.0 shipped foldMarginTokens 32000, i.e. fixed prompt + 32K).
+  assert.equal(policy.foldMarginTokens, 0)
+  assert.equal(policy.foldAboveTokens, 27000)
+  assert.equal(policy.foldBelowTokens, 20000)
+  assert.equal(policy.mechanicalFirst, true)
+  assert.equal(policy.recapDiet, true)
+  assert.equal(policy.factTable, true)
+  assert.equal(policy.recapFallbackDigest, true)
+  assert.equal(policy.keepLastObservationMaxTokens, 6000)
+  assert.equal(policy.recapReasoning, 'off')
+  assert.equal(policy.factMax, 1200)
+  assert.equal(policy.factBudgetTokens, 10000)
   assert.equal(policy.maxFoldsPerStep, 3)
   assert.equal(policy.foldMinGainTokens, 400)
   assert.equal(policy.recapMaxRatio, 0.6)
@@ -146,16 +160,19 @@ test('that policy is the cost-aware one measured in reports/REPORT-SAC-PARETO.md
   assert.equal(policy.digestResultChars, 2000)
   assert.equal(policy.digestShrinkToBudget, true)
   assert.equal(policy.replyReasoningFoldChars, 1500)
-  assert.equal(policy.stateMaxTokensThinking, 4096)
-  assert.equal(policy.contextBudgetTokens, 96000)
+  // 1.4.0: the first recap attempt starts from 8,192 (1.3.0: 4,096); see the bundle's comment.
+  assert.equal(policy.stateMaxTokensThinking, 8192)
+  assert.equal(policy.contextBudgetTokens, 29000)
   assert.equal(policy.pinInstructions, true)
   assert.equal(policy.stateProvider, '')
   assert.equal(policy.stateModel, '')
 })
 
 test('a short dialogue is not folded: three answered actions stay on the surface', () => {
-  const { above } = effectiveMarks(policy, 20000)
-  assert.equal(above, 52000, 'fixed prompt + 32K')
+  const { above, below } = effectiveMarks(policy, 20000)
+  assert.equal(above, 27000, 'absolute mark, whatever the fixed prompt (1.3.0: fixed prompt + 32K)')
+  assert.equal(below, 20000)
+  assert.equal(effectiveMarks(policy, 6000).above, 27000, 'a 5K customer-service prompt and a 20K coding prompt share the mark')
   // The same dialogue the 1.2.0 trigger folds (see the last test).
   assert.equal(planSacSpan(surface(3), policy, { requestTokens: above - 1, foldAboveTokens: above }), null)
 })

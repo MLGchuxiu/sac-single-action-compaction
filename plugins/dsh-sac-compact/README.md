@@ -164,6 +164,92 @@ the base layer. Restart the app (or reload the profile) to activate it.
 install marker is revision-scoped, so a module replacement re-installs its `summarize()` hook
 instead of trusting the previous module's mark.
 
+## What's new in 1.4.0 (fact table, 32K ceiling, lean recaps — 2026-11-30)
+
+Measured with DeepSeek-V4-Flash on a real `dsh headless` test bench where the agent reads one
+record per step and must reproduce every exact value at the end (bench scripts kept on the development machine;
+reports/REPORT-SAC-1.4.0.md). Every request stays under a **32,768-token ceiling**.
+
+Why: under a 32K ceiling 1.3.0 fell apart on 40 records. The paper template made the model rewrite
+the objective, the output contract and a growing table of values at every fold: the recap grew from
+1.5K to 8K output tokens, from the fifth fold on the recaps were repeatedly cut off at the output cap and retried, the share of
+read ids still on the surface fell to **0.65**, and the agent re-read 29 of 40 files (82 steps, 0/121
+facts). A leaner recap alone (checkpoint text −47%) fixed one of two runs; the other lost half of
+its table when a thinking model spent the whole output cap on hidden reasoning. The exact values were
+the single point of failure, and they never needed the model.
+
+- **Fact table** (`factTable`, `factPerResult`, `factChars`, `factMax`, `factBudgetTokens`): the
+  harness extracts exact values from every folded span — `key: value` header lines, JSON pairs and
+  identifiers such as `INV-138683`, labelled by the file or command they came from — into an
+  append-only table that each checkpoint renders verbatim in a `[SAC FACTS]` block. The recap request
+  shows the table as it will be after the fold and asks the model not to repeat it, so the recap is a
+  short handoff (state, computed totals, next action). Retention of exact values is 1.00 by
+  construction; the table is read back from the checkpoint after a restart. On 15 real sessions the
+  extractor yields 11–400 facts (64–2,275 tokens, median ≈ 500) per session.
+- **Recap diet** (`recapDiet`): the working-state recap leaves out what the pinned request already
+  says (objective, output contract, environment) and records what remains one item per line. On the
+  same six records the recap text went from 2,848 to 398 characters.
+- **Free digests first** (`mechanicalFirst`): under the size trigger, a fold the harness can write
+  itself (a finished turn, a repeated goal round) is taken before a model recap, and the request is
+  re-measured in between.
+- **Digest fallback** (`recapFallbackDigest`): when both state-update attempts are cut off or come
+  back empty, the checkpoint is a harness-written digest of the span instead of a partial recap.
+- **Absolute water marks for the ceiling**: `foldAboveTokens 27000`, `foldBelowTokens 20000`,
+  `contextBudgetTokens 29000` (1.3.0 shipped `foldMarginTokens 32000`, i.e. fixed prompt + 32K).
+  Measured peaks over the bench: 23.5K–27.7K. For a 128K window raise the three marks.
+- **First recap attempt at an 8,192 output cap** (`stateMaxTokensThinking: 8192`, 1.3.0: 4,096): the hidden
+  reasoning of a thinking model is not shorter just because the recap is. At 4,096 three of eighteen
+  recaps on 40 records were cut off and retried (55–77 s each); at 8,192 none of twelve were, and
+  the recap handoff itself asks for the latest value of a running total only (fold output 4.7K vs
+  12.9K tokens per run, fold time 54 s vs 129 s).
+- **Oversized actions fold** (`keepLastObservationMaxTokens: 6000`) and the **hard net measures the whole
+  request** (`contextBudgetTokens: 29000`, system prompt and tool schemas included). The shadow replay
+  of 15 real sessions showed requests of 42–50K estimated tokens *after* a fold: a 30–47K-character tool
+  result, or a thinking model's 60K-character reasoning block beside a 100-character result, kept raw
+  as "the newest observation". Such an action now folds with the span as a harness digest (its head and
+  its facts stay); the estimated peak over the 15 sessions fell from 50.0K to 38.8K, most sessions peak
+  under 31.5K. The absolute 27K marks also more than double the model recaps on these sessions
+  (535 → 1,219 over 5,574 steps) while the prompt total drops 191M → 138M tokens: the ceiling is bought
+  with folds, which is why each 1.4.0 fold is cheap (digest first, ~500-token handoff).
+- **Non-thinking recap** (`recapReasoning: 'off'`): the state update asks the route for its `off` reasoning
+  level when it declares one; a thinking model spends most of a fold's time and output on hidden
+  reasoning that a ~500-token handoff does not need. On 40 records: recap output 4.7–7.5K → 0.9K
+  tokens per run, fold time 54–76 s → 19 s, wall 211–236 s → 172 s. A route without an `off` level
+  keeps its default (the plugin falls back once and remembers). For a hand-declared DeepSeek route,
+  declare the levels so the adapter sends `thinking: {type: disabled}` (`reasoningEfforts` with
+  `off: "off"`, `compat.thinkingFormat: deepseek`); the agent itself keeps `reasoning: high`,
+  DeepSeek's default.
+- **Content-aware request estimate**: JSON (tool-call arguments, JSON-like results) is weighed at 2.5
+  characters per token and Chinese at 1.6 instead of the prose 3.5. On 1,689 bench steps the 1.3.0
+  estimator underestimated the real prompt by 11–13% on two JSON-heavy steps (a 20K-character file
+  written in one call: 30.4K real against 26.5K estimated); the new one never underestimates by more
+  than 4% (median +9%).
+- **Decision trail**: every pre-step decision (request size against the mark, the planned fold or
+  none) is written into the next fold's raw output (`[sac-decisions …]`), and a request that stays
+  over the mark for three steps with nothing to fold logs a warning — two earlier mechanisms had
+  failed silently (a configured path the live route never reached).
+- Fix: the per-result clip the planner computes for a shrunk digest (`digestClip`) never reached the
+  digest; 11 mechanical folds of the 1.3.0 multi-turn runs wrote every result at the full clip and
+  then dropped their oldest lines.
+- Fix: the τ² static adapter of the benchmark harness scored `0.7 × action names + 0.3 ×
+  info_recall` although it executes no tool; the score is now the action-name recall.
+- 125 tests (was 108), including the live format of the `read` tool (numbered lines, tags,
+  JSON-string arguments), which the first version of the extractor did not handle.
+
+All four mechanisms are config keys; `mechanicalFirst`, `recapDiet`, `factTable`,
+`recapFallbackDigest` false with the 1.3.0 marks is the 1.3.0 behaviour.
+
+**Measured but not shipped: `mechanicalSegments: all` with `digestResultChars: 400`.** With the
+fact table holding the values, the working state can also be folded by a harness digest (one line
+per action with a short head of each result). On the memory test this cut wall time by a further
+44% (181 s vs 320 s on 40 records) and model recaps from 6 to 1 per run; mem12 ran with no model
+call at all. It is not the default because the memory test is linear: 1.3.0 measured on τ²-bench
+that digesting the working state after every step made the agent redo its work (+60–80% steps),
+and that failure cannot show up here. Validated on τ²-bench (12 airline tasks, marks forced to
+8K so short tasks fold): reward 9/12 vs 8/12 (noise), but **29% more tool calls per task and 35%
+more tokens** with the free digests — the agent redoes work whose intermediate state the digest
+dropped. `frozen` therefore stays the shipped default.
+
 ## What's new in 1.3.0 (cost-aware folding, 2026-11-27)
 
 **The bundle now ships the cost-aware policy** (the keys at the end of
@@ -227,7 +313,7 @@ ten-step dialogue.
   a digest even when no tool action happened in the span, so automatic rounds never pile up copies of
   the objective (27 rounds: 27 copies on the surface without compaction, at most 2 with it).
 
-108 tests (was 78). Evidence and the Pareto comparison with 1.2.0, EoCC and full history:
+109 tests (was 79). Evidence and the Pareto comparison with 1.2.0, EoCC and full history:
 [`reports/REPORT-SAC-PARETO.md`](../../reports/REPORT-SAC-PARETO.md).
 
 ## What's new in 1.2.0 (multi-turn requests, 2026-11-25)
@@ -277,18 +363,20 @@ recall: false
 checklist: false
 ```
 
-Measured on the three downloaded benchmarks (12 tasks, n=1, same-window FHA control):
-SWE total tokens **2.19M → 0.71M (−67%)**, peak **102.9K → 16.7K**; Loong score **0.80 → 0.93**,
-tokens −17%; τ² unchanged (it never folds). Full report:
-[`reports/BENCH-REPORT-128K.md`](../../reports/BENCH-REPORT-128K.md).
-
-### Cost-aware policy (1.3.0) — shipped
+### Cost-aware policy (1.3.0) with the 1.4.0 keys — shipped
 
 ```yaml
 foldTrigger: size            # fold by request size, not by action count
-foldMarginTokens: 32000      # …once the request exceeds the fixed prompt (system + tools) by ~32K
-                             #   tokens, and down to the fixed prompt + ~16K. 24000 / 12000 trade
-                             #   more folds for a smaller context; 0 disables folding by size.
+foldAboveTokens: 27000       # …once the whole request reaches 27K tokens (estimated), down to 20K:
+foldBelowTokens: 20000       #   absolute marks that keep every request under the 32,768 ceiling
+foldMarginTokens: 0          #   (1.3.0: 32000 = fixed prompt + 32K; use for other windows)
+contextBudgetTokens: 29000   # hard net measured on the whole request (1.4.0)
+mechanicalFirst: true        # a digest the harness can write itself comes before a model recap
+recapDiet: true              # the working-state recap leaves out what the request already says
+factTable: true              # exact values from tool outputs live in a harness-written table
+recapFallbackDigest: true    # two cut-off/empty recap attempts → a digest of the span instead
+recapReasoning: 'off'        # a non-thinking recap on routes that declare an `off` level
+keepLastObservationMaxTokens: 6000 # an action heavier than this folds as a digest instead of staying raw
 maxFoldsPerStep: 3
 foldMinGainTokens: 400       # a model-written recap must free the recap + 400 tokens
 recapMaxRatio: 0.6           # recap ≤ 60% of its span (never "not smaller")
@@ -296,14 +384,14 @@ mechanicalFoldMaxTokens: 4000 # digests up to ~4K tokens are written by the harn
 mechanicalSegments: frozen   # (default) …for finished turns only, never the working state
 replyReasoningFoldChars: 1500 # a final reply with heavy reasoning folds with its turn
 digestResultChars: 2000      # JSON results are compacted by structure, not cut
-stateMaxTokensThinking: 4096 # a thinking agent's first recap starts from a 4,096 cap
-# stateProvider: other-provider        # optional: a non-reasoning model writes the recaps
+stateMaxTokensThinking: 8192 # a thinking agent's first recap starts from an 8,192 cap (1.3.0: 4,096)
+# stateProvider: other-provider             # optional: a non-reasoning model writes the recaps
 # stateModel: deepseek-v4.1-flash      # (~5 s per fold instead of 20–70 s with a thinking model)
 ```
 
 Keep `contextBudgetTokens` as the hard safety net; `foldMarginTokens` is the knob that traces the
-cost/context trade-off. Measured on 13 real long sessions (replayed): full history 2.19 billion
-tokens, this policy 189 million with 503 model-written recaps, 1.2.0 119 million with
+cost/context trade-off. Measured on 13 real long sessions (replayed): full history 21.9 hundred-million
+tokens, this policy 1.9 hundred-million with 503 model-written recaps, 1.2.0 1.19 hundred-million with
 2,558. On the τ²-bench subset it is full history by construction (1–2 folds in 36 tasks).
 
 On a 40-record memory test (read one 2,700-token record per step, then answer 120 facts and a total)
@@ -311,8 +399,15 @@ the shipped policy answered 120/120 in 6 of 6 runs (qwen3.8-27b ×4, GLM-5.3-Inn
 tokens against 3.28M for full history; SAC 1.2.0 with qwen3.8-27b re-read every file and still got
 74/120. On an 80-record version (GLM) the shipped policy was clean in 2 of 3 runs; in the third the
 model-written recap dropped part of the accumulated table and the agent re-read everything. A task
-that must carry many exact values for a long time is the known boundary of model-written recaps; the
-harness-written `ledger` (result heads) is the likely fix and is not wired into this policy yet.
+that must carry many exact values for a long time was the known boundary of model-written recaps;
+since 1.4.0 the fact table carries the values and the recap no longer does (under a 32K ceiling with
+DeepSeek-V4-Flash, 40 records: 2/2 runs with every fact, 0 re-reads, where 1.3.0 lost 35% of the ids
+and re-read 41 times — reports/REPORT-SAC-1.4.0.md).
+
+Measured on the three downloaded benchmarks (12 tasks, n=1, same-window FHA control):
+SWE total tokens **2.19M → 0.71M (−67%)**, peak **102.9K → 16.7K**; Loong score **0.80 → 0.93**,
+tokens −17%; τ² unchanged (it never folds). Full report:
+[`reports/BENCH-REPORT-128K.md`](../../reports/BENCH-REPORT-128K.md).
 
 ## Configuration
 
@@ -404,34 +499,28 @@ uncompacted history. The next step retries the fold.
 ## Tests
 
 ```bash
-node --test test/*.test.js
-# (or list the five files: sac-policy, integration, multiturn-policy, multiturn-integration, adaptive)
+node --test test/sac-policy.test.js test/integration.test.js test/multiturn-policy.test.js test/multiturn-integration.test.js
 ```
 
-108 tests cover: anchor detection, checkpoint absorption, balanced-cut selection, open-call safety,
+78 tests cover: anchor detection, checkpoint absorption, balanced-cut selection, open-call safety,
 batching, size guards, config sanitization, turn budget, surface adaptation, stream assembly, the
 pre-step dispatch path including failure isolation, plus the v9 pipeline: inline state extraction and
 fallback, ledger rendering, adaptive budget, checklist rendering, archived recall search, and tool
-registration; multi-turn sessions: pinned requests, finished-turn and archive folds, goal-round
-re-delivery, the anchored state update, the verbatim request list and its recovery after a restart;
-and cost-aware folding: the size trigger with hysteresis and margin-based marks, the gain guard,
-harness-written digests (finished turns only by default, structured JSON results compacted rather
-than cut, heavy final replies, shrinking to budget), bounded and uncut recaps (span-relative word
-limit, cut-off detection and retry with a doubled cap that stays up for the session, the larger cap
-for thinking models), the separate summarizer route, goal-round dedupe, workspace instructions kept
-out of the state update, and a legacy configuration that reproduces the 1.2.0 behaviour.
-
-The preset bundle adds 7 tests of its own
-([`plugins/dsh-sac-preset/test/preset-policy.test.js`](../dsh-sac-preset/test/preset-policy.test.js))
-that pin its `sac-compact` configuration to this bundle's shipped one.
+registration; and multi-turn sessions: pinned requests, finished-turn and archive folds, goal-round
+re-delivery, the anchored state update, the verbatim request list and its recovery after a restart.
 
 ## Limitations
 
 - A single action whose own observation exceeds the window cannot be repaired by compaction; pair it
   with `dsh-compaction-tool-result-pruner`.
-- The state is model-written and therefore lossy — this is inherent to SAC (paper §3.1). Pair the
-  plugin with an archive + retrieval tool if the task needs exact historical recall. User *requests*
-  are the exception: they are never summarized.
+- The state is model-written and therefore lossy — this is inherent to SAC (paper §3.1). Since 1.4.0
+  the exact values live in the harness-written fact table (`factTable`), so this applies to
+  relations, decisions and computed results rather than to values seen in tool output. User
+  *requests* are never summarized.
+- The fact table is bounded (`factMax` 1200 facts, `factBudgetTokens` 10000). Beyond the bound the
+  oldest facts leave first: a 160-record run at the earlier bound of 400 lost its earliest records
+  from fold 25 and the agent re-read from the start. Real sessions extract 7–300 facts; raise the two
+  keys for tasks that must carry more than ~400 records' worth of exact values.
 - Compaction runs *between* steps, so one step's parallel tool calls are folded together; this is the
   harness-level analogue of "one action per context".
 - The pinned requests and the states of finished turns are not reducible by compaction; keep

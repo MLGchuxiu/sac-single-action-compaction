@@ -10,6 +10,14 @@ task's own `evaluation_criteria` (actions + communicate_info).
 
 The limitation is explicit in the report: this measures policy comprehension,
 not multi-turn tool use.
+
+Scoring (fixed 2026-11-30, reports/REPORT-BENCH-COVERAGE.md §1.4): the score is
+the action-name recall of the plan. `communicate_info` items are facts the agent
+can only learn by executing tools against the database (a reservation id, a
+booking status); this adapter executes nothing, so no final message can contain
+them and the old `0.7 * names + 0.3 * info` score capped every such task at 0.7
+(85 valid runs of retail-29/36/37: info_recall > 0 in 0 of them). info_recall is
+still computed and reported as a diagnostic, but it no longer gates the score.
 """
 from __future__ import annotations
 
@@ -137,10 +145,12 @@ def _verify(task: dict):
             text = item if isinstance(item, str) else json.dumps(item, ensure_ascii=False)
             info_scores.append(1.0 if token_f1(message, text) >= 0.55 else 0.0)
         info_recall = sum(info_scores) / len(info_scores) if info_scores else 1.0
-        score = round(0.7 * name_recall + 0.3 * info_recall, 3)
+        # Action-name recall is the score; info_recall is a diagnostic only (see module docstring).
+        score = round(name_recall, 3)
         return {"score": score, "detail": {
             "names": f"{matched}/{len(expected_names)}",
             "info_recall": round(info_recall, 3),
+            "info_gates": False,
             "predicted": predicted_names,
         }}
     return verify

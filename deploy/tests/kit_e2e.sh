@@ -12,6 +12,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
 VERSION="$(python3 -c "import json;print(json.load(open('$REPO/plugins/dsh-sac-compact/package.json'))['version'])")"
 KIT="${1:-$REPO/deploy/dist/sac-deploy-kit-v$VERSION}"
+# Plugin files the kit installs (the manifest counts them; 1.3.0 shipped 18, 1.4.0 19).
+PAYLOAD="$(python3 -c "import json;print(json.load(open('$KIT/kit-manifest.json'))['payloadFiles'])")"
 OLD_KIT="${OLD_KIT:-}"
 T="$(mktemp -d /tmp/sac-kit-e2e.XXXXXX)"
 DSH_CLI="/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"
@@ -52,7 +54,7 @@ if [ -f "$OLD_KIT/install-sac.js" ]; then
   [ -d "$H/sac-backups" ] && bad "-check created a backup" || ok "-check changed nothing (no backup dir)"
   expect_exit 10 "diagnose before: findings" -- diag -dsh-root "$H" -profile desktop; has "this kit installs $VERSION"
   expect_exit 0 "update" -- upd -yes -dsh-root "$H" -profile desktop
-  has "all 18 files match the kit"; has "self-test:"; has "update complete: SAC $VERSION, preset method"; has "generated from this client's standard preset"
+  has "all $PAYLOAD files match the kit"; has "self-test:"; has "update complete: SAC $VERSION, preset method"; has "generated from this client's standard preset"
   [ "$(ver_of "$H/plugins/sac/dsh-sac-compact/package.json")/$VERSION" = "$VERSION/$VERSION" ] && ok "compact now $VERSION" || bad "compact version"
   diff -rq "$KIT/plugins/dsh-sac-compact" "$H/plugins/sac/dsh-sac-compact" > /dev/null && ok "compact files identical to the kit" || bad "compact files differ from the kit"
   grep -qF "link:$(python3 -c "import json;print(json.load(open('$T/s1-package.before.json'))['dependencies']['@local/dsh-sac-preset'][5:])")" "$H/profiles/desktop/package.json" && ok "existing link: path in package.json preserved" || bad "package.json link path changed"

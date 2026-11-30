@@ -2,11 +2,12 @@
 # Single-Action Compaction policy (`@local/dsh-sac-compact`) mounted inside the
 # same isolated compaction group as `compaction-basic`.
 #
-# Sessions that select this preset run the SAC policy measured in
-# reports/REPORT-SAC-PARETO.md (cost-aware folding, plugin 1.3.0): nothing
-# folds on a short dialogue, a long session is folded once the request has
-# grown large enough for a fold to pay for itself. Sessions on any other
-# preset never load it.
+# Sessions that select this preset run the SAC policy of plugin 1.4.0
+# (reports/REPORT-SAC-1.4.0.md, measured with DeepSeek-V4-Flash under a
+# 32,768-token ceiling): nothing folds on a short dialogue, a long session is
+# folded once the request reaches 27K tokens, exact values are kept in a
+# harness-written fact table, and the recap is a short handoff. Sessions on any
+# other preset never load it.
 #
 # The `sac-compact` config below must stay identical, key for key, to the
 # config in ../dsh-sac-compact/cordis.patch.yml (the bundle's shipped policy):
@@ -17,7 +18,7 @@
       config:
         id: sac
         name: SAC 单动作压缩
-        description: 请求变大后才折叠：短对话等同全量历史，长会话把已完成的工作折叠成一段语义状态（论文 arXiv:2611.05306；1.3.0 成本感知折叠）。
+        description: 请求变大后才折叠，每个请求不超过 32,768 token；精确值由 harness 记在事实表里，模型只写简短交接（论文 arXiv:2611.05306；1.4.0）。
         order: 10
         plugins:
           - id: persona
@@ -130,7 +131,8 @@
                   trimObservationOver: 4000
                   stateMaxWords: 400
                   stateInputLean: true
-                  contextBudgetTokens: 96000
+                  # Hard net under the 32,768-token ceiling, measured on the whole request.
+                  contextBudgetTokens: 29000
                   inlineFallbackAfter: 2
                   ledger: false
                   ledgerChars: 2400
@@ -147,23 +149,21 @@
                     - goal
                   maxPinnedInstructions: 4
                   instructionChars: 4000
-                  # Cost-aware folding (plugin 1.3.0, the shipped policy; identical
-                  # to ../dsh-sac-compact/cordis.patch.yml). Folding pays for itself
+                  # Cost-aware folding (plugin 1.3.0; identical key for key to
+                  # ../dsh-sac-compact/cordis.patch.yml). Folding pays for itself
                   # only on long sessions: on a ten-step dialogue a model-written
                   # recap costs more than the context it frees, and folding often
                   # makes the agent re-read what was folded
                   # (reports/REPORT-SAC-PARETO.md). Hence:
                   foldTrigger: size
-                  # …fold by the size of the whole request, not by action count,
-                  foldMarginTokens: 32000
-                  # …once it exceeds the fixed prompt (system prompt + tool
-                  # schemas) by about 32K tokens, and down to the fixed prompt +
-                  # about 16K (foldBelowTokens 0 = half the margin). One setting
-                  # then fits a 5K customer-service prompt and a 20K coding-agent
-                  # prompt. Lower it to 24000 or 12000 to trade more folds for a
-                  # smaller context.
-                  foldAboveTokens: 0
-                  foldBelowTokens: 0
+                  # …fold by the size of the whole request (system prompt, tool
+                  # schemas and surface), not by action count. Since 1.4.0 the
+                  # marks are absolute so that no request exceeds the
+                  # 32,768-token ceiling (see the bundle's comments for other
+                  # windows).
+                  foldMarginTokens: 0
+                  foldAboveTokens: 27000
+                  foldBelowTokens: 20000
                   maxFoldsPerStep: 3
                   foldMinGainTokens: 400
                   # …a model recap only replaces a span at least the recap + 400
@@ -187,8 +187,9 @@
                   # being handed to the model.
                   replyReasoningFoldChars: 1500
                   # A final reply with heavy reasoning folds with its turn.
-                  stateMaxTokensThinking: 4096
-                  # A thinking agent's first recap starts from a 4,096 output cap.
+                  # A thinking agent's first recap starts from an 8,192 output cap
+                  # (see the bundle's comment).
+                  stateMaxTokensThinking: 8192
                   goalDedupe: true
                   # Optional, not set here: stateProvider / stateModel, a
                   # non-reasoning model that writes the recaps (about 5 s instead
@@ -198,6 +199,23 @@
                   stateMaxTokensCeiling: 8192
                   standingSourceKinds:
                     - agent-instructions
+                  # 1.4.0 (reports/REPORT-SAC-1.4.0.md): free digests before
+                  # model recaps, a leaner recap, the harness-written fact table,
+                  # and a digest when both recap attempts are cut off or empty.
+                  mechanicalFirst: true
+                  recapDiet: true
+                  factTable: true
+                  factPerResult: 12
+                  factChars: 160
+                  factMax: 1200
+                  factBudgetTokens: 10000
+                  recapFallbackDigest: true
+                  # Not the one kept raw once over the mark: an action heavier than
+                  # this folds as a digest (see the bundle's comment).
+                  keepLastObservationMaxTokens: 6000
+                  # A non-thinking recap when the route offers an `off` level (see
+                  # the bundle's comment for the model declaration that enables it).
+                  recapReasoning: 'off'
                   #
                   # 1.2.0 behaviour (fold after actionsPerCompaction actions), if
                   # wanted: foldTrigger actions, foldMarginTokens 0,

@@ -4,9 +4,155 @@
 和 `@local/dsh-sac-preset`（GUI 预设，[`plugins/dsh-sac-preset`](plugins/dsh-sac-preset/README.md)）。两条版本线的对应关系见
 [docs/VERSIONS.md](docs/VERSIONS.md)。
 
+- **[1.4.0](#140--2026-12-01)** — harness 事实表 + 32K 上限 + 精简 recap（出厂 1.3.0 对照、τ² 全集）
 - **[1.3.0](#130--2026-11-28)** — 成本感知折叠 + 预设对齐出厂策略 + 离线更新包
   - 内含 **[1.2.0](#120--2026-11-25)** — 多轮会话修复（上一个发布版本是 1.1.0，所以 1.2.0 的改动也在这里）
 - **[English](#english)**
+
+---
+
+## 1.4.0 — 2026-12-01
+
+> 代码定稿于 2026-11-30（九轮迭代）；出厂 1.3.0 对照与 τ²-bench 全集补于 2026-12-01。模型：DeepSeek-V4-Flash-0731（推理模型）。
+> 取证与实验全文：[`reports/REPORT-SAC-1.4.0.md`](reports/REPORT-SAC-1.4.0.md)；补充对照：[`reports/REPORT-SAC-130-factory-vs-140.md`](reports/REPORT-SAC-130-factory-vs-140.md)、[`reports/REPORT-TAU2-FULLSET.md`](reports/REPORT-TAU2-FULLSET.md)。
+
+**一句话**：把「精确值」从模型手里拿走——harness 从工具结果里抽出 `key: value` / JSON 对 / 编号，写进一张只增不减的**事实表**，每个 checkpoint 原样渲染，模型只写简短交接；配合绝对水位（整个请求 27K 折、折到 20K、硬保险 29K），**每一次请求都不超过 32,768 token**。同一个推理模型上，1.3.0 的出厂策略过不了 40 条记录的记忆测试，而且按设计守不住这个上限。
+
+### 为什么要改：1.3.0 在 32K 上限下的失效动力学
+
+约束是「任何一次请求的上下文峰值 ≤ 32,768 token」。把 1.3.0 的水位从「固定提示 + 32K」改成绝对值 27K 后，40 条记录的记忆测试（每步读一条 2.7K token 的记录，最后写出全部精确值 + 总额）3 条轨迹全部失败：
+
+| 折叠 | surface 上还在的已读 id | 保留率 | recap 输出 token | 备注 |
+|---|---|---|---|---|
+| 1–4 | 全部 | 1.00 | 1.5K–2.3K | paper 模板每次重写目标 / 事实 / 修改 / 验证 / 死胡同 / 计划 / 契约 + 整张表 |
+| 5 | 32 → 25 | 0.78 | 5.5K | 首试在 4096 截断、重试 |
+| 7 | 40 → 26 | 0.65 | 7.6K | 截断 + 重试 |
+| 8–12 | 18–28 | 0.45–0.70 | 5.6K–8.1K | 每次都截断重试；代理重读，重读的内容又被折叠又丢 |
+
+82 步里 41 次重读、29/40 个文件被读了两到三遍，最后一分不得。2026-12-01 补的对照说明根因**不是水位改写**：出厂配置的 1.3.0（`sac130f`）1/3、备份的 1.3.0 代码（`sac130c`）0/2——四条失败轨迹的第 4 次折叠首试都在 4,096 处被截断且可见文本为 0；水位只决定从第几次折叠开始（27K：第 5 次；出厂水位：第 4 次）。出厂 1.3.0 按设计守不住上限（峰值 34,468–37,896，mem40 每次运行 6–23 个请求超上限）。「模型抄表」是单点故障：推理模型会把输出预算全花在隐藏推理上，而精确值本来就不需要模型来记。
+
+### 改进了什么：11 个机制，每个都是一个配置键
+
+| 机制（配置键） | 改了什么 / 为什么 |
+|---|---|
+| **绝对水位**（`foldAboveTokens 27000` / `foldBelowTokens 20000` / `contextBudgetTokens 29000`；`foldMarginTokens 0`） | 每个 request 都在 32,768 以内；估算器偏低约 4%，由余量吸收；实测峰值 mem40 24,286–24,575、mem80 25,025–25,591（直接复测 11 次峰值最高 26,901）。128K 窗口改 100000 / 70000 / 110000。 |
+| **harness 写的事实表**（`factTable`，`factPerResult 12` / `factChars 160` / `factMax 1200` / `factBudgetTokens 10000`） | 从每个被折叠片段的工具结果抽 `key: value` / JSON 对 / `INV-138683` 类编号，按来源文件或命令标注，只增不减，每个 checkpoint 原样渲染为 `[SAC FACTS]`；recap 请求附表并要求不再抄。保留率按构造为 1.00。抽取器先在 15 个真实会话上离线审计（收紧为「单标识符键 + 数据形态的值 + 非记录型结果最多取 3 对」）：每会话 11–400 条、64–2,275 token，中位约 500 token。 |
+| **recap 瘦身**（`recapDiet`） | 请求已逐字钉在 surface 上，recap 不再重述目标 / 输出契约 / 环境，值一行一个，累计值只留最新一个。mem12：checkpoint 文本 1,512 字符（paper 模板 2,848），折叠 2 → 1 次，折叠耗时 33.8 → 16.8 s。 |
+| **先机械后模型**（`mechanicalFirst`） | 尺寸触发下，harness 能自己写的折叠（已结束轮次、重复 goal 轮）先于模型 recap，中间重新计量；mt60 上两次免费摘要先于模型 recap（决策日志 `frozen:mechanical`）。 |
+| **摘要兜底**（`recapFallbackDigest`） | 两次状态更新都被截断或为空 → checkpoint 改为 harness 写的摘要行，而不是半截 recap。 |
+| **recap 首试上限 8192**（`stateMaxTokensThinking` 4096 → 8192） | 推理模型的隐藏推理不会因为 recap 变短而变短：mem40 截断重试 3/18 → 0/12；recap 输出 8.8K–14.9K（中位 12.9K）→ 4.7K token / 次；折叠耗时合计中位 129 s → 53 s。只宣称「少一次重试、recap 更短」，不宣称墙钟。 |
+| **超大动作折叠 + 请求级硬保险**（`keepLastObservationMaxTokens 6000`；`contextBudgetTokens` 按整个请求计量） | 15 个真实长会话（5,574 步）影子重放：32K 上限让模型 recap 从 535 次涨到 1,219 次、prompt 总量 191.2M → 137.7M（−28%）——上限是用折叠次数买的，所以每次折叠必须便宜。折后请求仍曾达 42–50K：`keepLastObservation` 把「最新的观测」原样留着，而它可能是 30–47K 字符的工具结果或一段 6 万字符的隐藏推理。超过 6K token 的动作改为随片段折成 harness 摘要行（头部与事实留在表里），硬保险按整个请求（含系统提示与工具定义）计量：重放峰值 50.0K → 38.8K，多数会话 ≤ 31.5K。在线 big12：模型折叠 4 → 1 次、prompt 270K → 233K，仍 37/37、0 重读。 |
+| **非推理 recap**（`recapReasoning: 'off'`） | 路由声明 `off` 档位时，recap 调用带 `off`：recap 输出 4.8K / 7.5K → 0.9K token / 次（每次 120–221），折叠耗时合计 54 / 76 s → 19 s（中位 3.1 s），墙钟 211 / 236 s → 172 s；mem80 折叠输出 18.0K / ~190 s → 2.7K / 50 s。路由不认则回退一次并记住。 |
+| **按内容加权的估算器**（代码，无键） | JSON 2.5、中文 1.6、英文 3.5 字符每 token。1,689 个真实步骤上校准：1.3.0 的 `chars/3.5` 在 2 步上低估 11–13%（一次 `write` 写出 20K 字符 JSON 再读回 7.7K，估算 26.5K < 27K 没折，真实 30.4K）；新估算器最差低估 3.6%、中位 +9%（略早折，换上限的安全边际）。mem80 峰值 30.4K → 25.2K。 |
+| **决策日志**（代码） | 每个 pre-step 的决策（请求大小对水位、计划折叠或不折）写进下一次折叠的 `rawOutput`（`[sac-decisions …]`）；超水位折不动 3 步即告警——此前两个机制曾静默失效。 |
+| **事实表上限**（`factMax 1200` / `factBudgetTokens 10000`） | mem160（480 个事实）在 factMax 400 下第 25 次折叠起淘汰最老事实、第 33 次后表里只剩 rec_49–160，代理读完发现前面的没了、从头重读再被淘汰：0/481。改后 481/481、峰值 25,074、31 次折叠、0 重读、175 次请求；真实会话每会话 7–300 个事实，1200 留有余量。 |
+
+四个开关（`mechanicalFirst`、`recapDiet`、`factTable`、`recapFallbackDigest`）关掉、上限改回 4096、`keepLastObservationMaxTokens 0`、水位改回 1.3.0 = 1.3.0 行为（但按内容加权的估算器、`digestClip` 透传、决策日志与请求级硬保险是代码改动，关不掉；对照里另跑了备份的 1.3.0 代码本身）。
+
+### 修复了什么
+
+- **事实表在进程边界丢失**。新一轮是新的 `dsh --session-id` 进程，内存里的表是空的；旧恢复逻辑按 `source.kind` 找 checkpoint，而后端回放给 summarize 的消息不带 `source`，于是没恢复，回合边界的 checkpoint 里只剩 4 条事实——mt60 曾 **0/181**、第 2 轮重读 18 个文件。GUI 里重启客户端后续跑旧会话走的是同一条路径。改为按 `[SAC FACTS]` 标记恢复（先片段、再整个 surface），新测试走完整钩子链路；修复后 r3c / r140 都是 181/181，表在 13 次折叠里 6 → 60 条单调增长（跨 4 个进程）。
+- **mem160 事实淘汰重读循环**：见上表末行。
+- **上限漏洞**：折完之后请求仍有 42–50K——见上表「超大动作折叠」。
+- **`digestClip` 没传到钩子**：规划器为缩小的摘要算出的逐结果裁剪从未到达摘要。`resolveFold` 透传，并加走完整链路的测试。
+- 顺手修的：携带的旧摘要把「Earlier steps, recorded by the harness」标题再写一遍（1.3.0 小缺陷）；τ² 静态适配器的分数改为动作名召回（`info_recall` 降为诊断项）；τ² profile 加同一套重试策略（代理按小时窗口限 token，DSH 默认 16 s 就放弃重试）。
+
+### 实测效果
+
+**mem40（40 条记录、121 项精确值 + 总额；每臂中位数，括号内为运行次数）**
+
+| 臂 | 满分 | 折叠（模型 / 机械 / 截断） | 模型为 recap 写的 token | 折叠耗时合计 | prompt token | 峰值上下文 | 超 32,768 的请求 | 保留率（最差） | 重读 | 墙钟 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| **1.4.0 出厂**（`r140`，5 次） | **5/5** | 6 / 0 / 0 | **5,444** | **60.8 s** | **732,879** | **24,479** | **0** | **1.00** | **0** | **211 s** |
+| 1.3.0 策略，水位改到绝对 27K（`sac130`，1 次） | 0/1 | 12 / 0 / 3 | 55,704 | 805.9 s | 1,426,648 | 27,671 | 0 | 0.45 | 41 | 1,571 s |
+| 1.3.0 **出厂配置**（`sac130f`，3 次） | 1/3 | 17 / 0 / 5 | 84,977 | 982.5 s | 3,544,065 | 36,202 | 18 | 0.33 | 121 | 1,456 s |
+| 1.3.0 **出厂代码 + 出厂配置**（`sac130c`，2 次） | 0/2 | 16.5 / 0 / 7 | 93,596 | 1,158.7 s | 3,640,515 | 37,152 | 22 | 0.05 | 121 | 1,839 s |
+
+出厂 1.3.0 按设计不守 32K 上限（请求到「固定提示 + 32K」才折），所以有请求超过 32,768。读法：1.3.0 的失效由推理模型的 recap 截断驱动——四条失败轨迹的第 4 次折叠首试都在 4,096 的输出上限处被截断且可见文本为 0——与水位无关；水位只决定从第几次折叠开始（27K：第 5 次；出厂水位：第 4 次）。1.3.0 自己报告里出厂水位 6/6 满分是在 qwen / GLM 上量的。
+
+**mem80（80 条记录、241 项精确值 + 总额；每臂 1–2 次，逐次列出）**
+
+| 臂 | 满分 | 折叠（模型 / 机械 / 截断） | 模型为 recap 写的 token | 折叠耗时合计 | prompt token | 峰值上下文 | 超 32,768 的请求 | 保留率（最差） | 重读 | 墙钟 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| **1.4.0 出厂**（`r140`，2 次） | **2/2** | 14 / 0 / 0；15 / 0 / 0 | 12,092；10,227 | 138.4 s；122.1 s | 1,435,051；1,503,420 | 25,025；25,591 | 0；0 | 1.00；1.00 | 0；0 | 428 s；464 s |
+| 1.3.0 出厂代码 + 出厂配置（`sac130c`，1 次） | 1/1 | 11 / 0 / 7 | 52,958 | 758.9 s | 2,084,034 | 37,603 | 14 | 0.23 | 0 | 1,157 s |
+
+出厂 1.3.0 代码的这 1 次满分不是靠 recap：11 次折叠 7 次截断，保留率最低 0.234，最后是代理用 `grep` 从测试台放在工作目录的进度文件里把早先的值找回来的（n = 1）。相对同夜的 1.4.0（`r140` 第 2 次）：prompt +39%、墙钟 2.49×、折叠耗时 758.9 s 对 122.1 s。
+
+同一测试台的其它任务（出厂配置 `r140`）：mt60（4 轮会话）**181/181 ×4**（含跨进程恢复后）；big12（3 条大 10 倍的记录）37/37、3 次折叠（1 模型 / 2 机械）、233K prompt、0 重读；mem160 **481/481**（`factMax 1200` 后）；出厂配置直接复测 **11 次 1,523/1,523 事实、0 重读、峰值最高 26,901**；1.4.0 的全部运行里超过 32,768 的只有 FHA 参照那一格（42,941）。
+
+**τ²-bench 全集 184 题（airline 50 / telecom 20 / retail 114）· 每题 1 trial · seed 300 · 代理 DeepSeek-V4-Flash-0731 · 用户模拟器与判分 Qwen3.8-27B · 2026-12-01**
+
+| 臂 | 通过 | 成功率 | airline | telecom | retail | 工具调用 / 题 | prompt token / 题 | 峰值上下文（最大） | 折叠（LLM / 摘要；有折叠的仿真） | 超 32,768 的请求 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| **1.4.0 出厂**（`r140`） | **160/184** | 0.870 | 42/50 | 20/20 | 98/114 | 8.37 | 78,540 | 25,456 | 1（0 / 1；1 个） | 0 |
+| 1.3.0 策略，水位改到绝对 27K（`sac130`） | 163/184 | 0.886 | 44/50 | 20/20 | 99/114 | 8.23 | 77,494 | 25,483 | 4（1 / 3；1 个） | 0 |
+
+逐题配对（184 对）：reward 差 −0.016，95% bootstrap 区间 [−0.060, +0.027]；符号检验 7 / 10（167 题两臂同分），p = 0.63——**无差异（噪声带内）**。两臂代码相同、只差 6 个策略键；27K 水位下 τ² 几乎不折叠（368 个仿真里 2 个），所以全集回答的是「1.4.0 不会把短任务拖坏」，回答不了「折叠发生时谁更好」。两臂 184/184 仿真全部 `user_stop`。这是两个版本第一次跑全集（此前只在 1.2.0 那一轮用另一个代理模型跑过一次）。
+
+**预算**：1,000 元（DeepSeek 官网价格，峰谷价与缓存命中价都算）。1.4.0 全部实验（九轮迭代 + 2026-12-01 的出厂 1.3.0 对照与 τ² 全集；真实会话重放不调模型）账本累计**实际 132.23 元 / 最坏口径 325.39 元**，其中 2026-12-01 这一轮 ≈ 21 元 / ≈ 131 元（出厂 1.3.0 对照 8.59 / 55.54 元，τ² 含两个 pilot 12.62 / 75.63 元）。「最坏口径」= 全部 prompt 按未命中峰价、输出按峰价、忽略缓存。
+
+**实测但不设为默认：`mechanicalSegments: all`**（活动段也交给免费摘要）。记忆测试上更优（mem40 墙钟 181 s 对 r2 的 320 s、模型 recap 6 → 1 次），但记忆测试是线性任务，测不到「每步摘要工作区会让代理重做」；τ² 上（12 道 airline 题 × 2 trial，水位压到 8K 强制折叠）出厂配置 19/24、19.2 次工具调用 / 题，免费摘要 16/24、24.8 次（+29%）、token +35%。`frozen` 保持出厂默认。（第 8 轮 τ² 子集的用户模拟器实际运行在 GLM-5.4-Inner 上——模型服务对模型名区分大小写、对不认识的名字静默回退——两臂同条件、消融结论不变；全集已改用正确大小写的名字并核对过应答。）
+
+### 兼容性与回退
+
+- **出厂配置就是这套策略**（[`cordis.patch.yml`](plugins/dsh-sac-compact/cordis.patch.yml)），预设与 bundle 逐键相同（57 个键）。
+- **回到 1.3.0 的行为**：`mechanicalFirst`、`recapDiet`、`factTable`、`recapFallbackDigest` 置 `false`；`stateMaxTokensThinking 4096`；`keepLastObservationMaxTokens 0`；水位改回 `foldMarginTokens 32000`、`foldAboveTokens 0`、`foldBelowTokens 0`、`contextBudgetTokens 96000`。
+- **128K 窗口**：`foldAboveTokens 100000 / foldBelowTokens 70000 / contextBudgetTokens 110000`。
+- `recapReasoning: 'off'` 在路由没有声明 `off` 档位时自动回退并记住，不影响其它路由。
+- 1.2.0 的多轮修复（指令逐条钉住）与 1.3.0 的成本感知折叠不变；短对话仍然一次都不折。
+
+### 升级须知
+
+- **预设组合在会话创建时固化。** 更新后要**完全退出并重启客户端，再新建会话**；已有会话仍然固定在旧组合（含旧配置）上。
+- 其它机器用离线更新包 `sac-deploy-kit-v1.4.0.zip`（挂在本仓库的 GitHub Release v1.4.0 下）：`update-sac.cmd -check` 只看不改（退出码 10 = 需要更新）→ `update-sac.cmd` 更新（agent / 脚本运行加 `-yes`）→ `update-sac.cmd -rollback` 撤销上一次更新。macOS 把 `update-sac.cmd` 换成 `./update-sac.sh`。
+- **可选：非推理 recap**。预设不拥有 provider 配置；对手写声明的 DeepSeek 路由，在用户 profile 的 provider 段声明推理档位，适配器才会发送 `thinking: {type: disabled}`（`reasoningEfforts` 含 `off`、`compat.thinkingFormat: deepseek`），代理自身的 `reasoning` 档位不变。写法见 [`cordis.patch.yml`](plugins/dsh-sac-compact/cordis.patch.yml) 的注释。
+- 要带更多精确值的长任务：调大 `factMax` / `factBudgetTokens`（插件 README「Limitations」）。
+
+### 离线更新包（`deploy/`、`tools/`）
+
+流程与 1.3.0 相同（检查现状 → 备份 → 逐文件写入并校验 → 从目标机器的 standard 预设现场生成 SAC 预设 → 注册 → 自检，任一步失败自动还原）。1.4.0 的包载荷 19 个文件（1.3.0 为 18，多一个 `test/v140.test.js`），[`deploy/tests/kit_e2e.sh`](deploy/tests/kit_e2e.sh) 改为从 manifest 读这个数。构建：`python3 tools/build_sac_deploy_kit.py`（先跑 132 个测试）。
+
+### 已知局限
+
+- **样本小、单一模型。** 全部在 DeepSeek-V4-Flash-0731 上；mem40 上 `r140` 5 次、`sac130f` 3 次、`sac130c` 2 次、r2 3 次、r1 / r4 各 2 次、其余 1 次；mem80 每臂 1–2 次；mt60 每臂样本少。分数与保留率是确定性指标；墙钟的 A/A 带约 ±15–20%（r4 在 mem40 上的 194 / 203 s 落在带外但 mem80 没有复现）。
+- **τ² 只能回答「不拖坏短任务」。** 全集 184 题每题 1 trial，27K 水位下 368 个仿真只有 2 个发生折叠；结论是「无差异（噪声带内）」而不是「相等」（184 对 × 1 trial 对真实 +6 pp 的差只有约 38% 的检出率）。
+- **`recapReasoning: 'off'` 依赖路由声明档位**；P3「推理过期」在 DeepSeek 上不可行（带 `tools` 的请求必须完整回放 `reasoning_content`），推理块的体积只能靠超大动作折叠与代理侧降低 `reasoning_effort` 控制。
+- 事实表的 1.00 保留率按构造成立：保证「读过的值还在」，不保证模型用对。
+- 多轮会话里已结束轮次的摘要互不合并（r3b 在 mt60 上折了 31 次、prompt +20%）——下一步的改进项。
+- `bash` 在 headless 沙箱里不可用，记忆测试里代理算总额只能手算；两臂相同，不影响对比。
+- 更新包的 Windows 专属部分仍只经过把平台模拟成 win32 的流程测试，没有在真机上测过；第一次在内网跑请先 `-check`。
+
+### 测试
+
+| 包 | 1.3.0 | 1.4.0 |
+|---|---|---|
+| `@local/dsh-sac-compact` | 108 | **125**（`sac-policy` 18、`integration` 30、`multiturn-policy` 16、`multiturn-integration` 14、`adaptive` 30、`v140` 17） |
+| `@local/dsh-sac-preset` | 7 | **7**（期望改到 32K 水位） |
+| `@local/dsh-tau2-bridge` | 4 | 4 |
+| 部署包端到端回归 | 89 | 89 |
+
+`v140.test.js` 覆盖：真实 `read` 工具格式（行号、标签、JSON 字符串参数）下的事实抽取、走完整钩子链路的 `digestClip`、事实表跨进程恢复、超大动作折叠、非推理 recap 回退。
+
+```bash
+cd plugins/dsh-sac-compact && node --test test/*.test.js
+cd ../dsh-sac-preset    && node --test test/*.test.js
+```
+
+### 仓库里新增的内容
+
+| 路径 | 内容 |
+|---|---|
+| [`reports/REPORT-SAC-1.4.0.md`](reports/REPORT-SAC-1.4.0.md) | 1.4.0 的取证：九轮迭代、帕累托前沿、第 10 轮出厂 1.3.0 对照 |
+| [`reports/REPORT-SAC-130-factory-vs-140.md`](reports/REPORT-SAC-130-factory-vs-140.md) | 出厂 1.3.0（配置与备份代码）对 1.4.0 的同夜对照：失效动力学、超上限请求数、逐次运行表 |
+| [`reports/REPORT-TAU2-FULLSET.md`](reports/REPORT-TAU2-FULLSET.md) | τ²-bench 全集 184 题的 1.4.0 对 1.3.0@27K：逐题配对、噪声带、模拟器 model 名更正 |
+| [`harness/bench/tau2.py`](harness/bench/tau2.py) | τ² 静态适配器分数改为动作名召回 |
+| [`harness/tau2/make_profiles.py`](harness/tau2/make_profiles.py) | τ² profile 加重试策略（代理按小时窗口限 token） |
+| [`tools/audit_bench_coverage.py`](tools/audit_bench_coverage.py) | 评测集覆盖率与区分度审计（只读落盘结果，不调模型） |
+
+### 发布版说明
+
+延续本仓库既有的公开标准：内部代理、服务商与账号名称改为中性表述，会话短号与机器路径不包含在发布仓库中；报告里提到的 `work/goal_sac140/…`、`results/…`、`backup/…` 路径属于开发机的本地仓库，未发布；数字与结论未作改动。
 
 ---
 
@@ -205,6 +351,17 @@ cd ../dsh-sac-preset    && node --test test/*.test.js
 ## English
 
 This file records the changes of two packages: `@local/dsh-sac-compact` (the compaction plugin) and `@local/dsh-sac-preset` (the GUI preset). The sections above are the full Chinese changelog; what follows is the English summary of the same facts.
+
+### 1.4.0 — 2026-12-01
+
+**In one sentence**: exact values are taken away from the model — the harness extracts `key: value` pairs, JSON pairs and identifiers from tool outputs into an append-only fact table rendered verbatim in every checkpoint, and the model writes a short handoff only. With absolute water marks (fold at 27K, down to 20K, hard net 29K on the whole request) **no request exceeds 32,768 tokens**. On the same reasoning model (DeepSeek-V4-Flash-0731) 1.3.0's shipped policy fails the 40-record memory test and, by design, does not respect the ceiling.
+
+- **Why.** Under a 32K ceiling 1.3.0's recaps grew from 1.5K to 8K output tokens; from the fifth fold on ids visible on the surface fell to 0.45 and the agent re-read 29 of 40 files (0/121 in 3 of 3 runs). The 2026-12-01 control shows the cause is the model, not the water marks: 1.3.0's shipped configuration scored 1/3 and the backed-up 1.3.0 code 0/2, with the fourth fold's first recap cut off at the 4,096 cap and no visible text; the shipped 1.3.0 also lets 6–23 requests per mem40 run exceed 32,768 (peaks 34.5K–37.9K).
+- **What changed.** Harness-written fact table (`factTable`, `factPerResult 12`, `factChars 160`, `factMax 1200`, `factBudgetTokens 10000`; retention 1.00 by construction); lean recaps (`recapDiet`); free harness digests before model recaps (`mechanicalFirst`); a digest when both recap attempts are cut off or empty (`recapFallbackDigest`); first recap attempt at an 8,192 cap (`stateMaxTokensThinking`, truncation retries 3/18 → 0/12); actions over 6K tokens fold as digests and the hard net measures the whole request (`keepLastObservationMaxTokens 6000`; 15-session replay peak 50.0K → 38.8K); `recapReasoning: 'off'` on routes that declare it (fold time 54–76 s → 19 s); a content-weighted request estimator (worst under-estimate 13% → 3.6% on 1,689 steps); a per-step decision trail.
+- **Fixed.** Fact table lost at process boundaries (now recovered by the `[SAC FACTS]` marker); mem160 eviction loop (`factMax` 400 → 1200, 0/481 → 481/481); ceiling leak on oversized tool results; `digestClip` never reaching the digest.
+- **Measured** (DeepSeek-V4-Flash-0731, 2026-11-30 – 12-01). mem40: 1.4.0 shipped **5/5** (121/121), 0 requests over the ceiling, retention 1.00, 0 re-reads, 732,879 prompt tokens and 211 s wall (medians), against 1.3.0 shipped configuration 1/3 (3.54M prompt tokens, 121 re-reads, 18 requests over the ceiling) and the backed-up 1.3.0 code 0/2. mem80: **2/2** (241/241). mt60 181/181 ×4. τ²-bench full set (184 tasks, 1 trial each): 1.4.0 160/184 against 1.3.0@27K 163/184 — paired difference −0.016, 95% bootstrap [−0.060, +0.027], no difference (within noise); at 27K only 2 of 368 simulations folded at all. `mechanicalSegments: all` is measured but not shipped (29% more tool calls per task on τ²).
+- **Upgrade.** Same kit flow as 1.3.0, then restart the client and create a new session. Changed keys: `foldMarginTokens 32000 → 0`, `foldAboveTokens 0 → 27000`, `foldBelowTokens 0 → 20000`, `contextBudgetTokens 96000 → 29000`, `stateMaxTokensThinking 4096 → 8192`. New keys: `mechanicalFirst`, `recapDiet`, `factTable` (+ `factPerResult`, `factChars`, `factMax`, `factBudgetTokens`), `recapFallbackDigest`, `keepLastObservationMaxTokens`, `recapReasoning`.
+- **Tests.** Plugin 108 → 125, preset 7, τ² bridge 4, deploy-kit end-to-end regression 89 — all passing. Reports: [REPORT-SAC-1.4.0.md](reports/REPORT-SAC-1.4.0.md), [REPORT-SAC-130-factory-vs-140.md](reports/REPORT-SAC-130-factory-vs-140.md), [REPORT-TAU2-FULLSET.md](reports/REPORT-TAU2-FULLSET.md) (Chinese).
 
 ### 1.3.0 — 2026-11-28
 
